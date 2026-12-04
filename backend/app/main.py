@@ -3,11 +3,12 @@ from fastapi import FastAPI
 
 from app.database import engine, Base
 from app import models
-from app.routes import products
-from app.routes import orders
+from app.routes import products, orders, ai
+
 
 # Create database tables
 Base.metadata.create_all(bind=engine)
+
 
 # Create FastAPI application
 app = FastAPI(
@@ -16,9 +17,11 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Connect inventory routes
+
+# Register API routers
 app.include_router(products.router)
 app.include_router(orders.router)
+app.include_router(ai.router)
 
 
 # Home endpoint
