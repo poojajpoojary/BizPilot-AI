@@ -3,8 +3,9 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models import Product, Order, OrderItem, Payment
+from app.models import Product, Order, OrderItem, Payment, User
 from app.schemas import AIOrderRequest
+from app.routes.auth import get_current_user, require_owner
 
 router = APIRouter(
     prefix="/orders",
@@ -12,7 +13,10 @@ router = APIRouter(
 )
 
 
-# Normalize common unit names
+# --------------------------------------------------
+# NORMALIZE PRODUCT UNITS
+# --------------------------------------------------
+
 def normalize_unit(unit: str) -> str:
     value = unit.strip().lower()
 
@@ -21,21 +25,17 @@ def normalize_unit(unit: str) -> str:
         "pieces": "pieces",
         "pc": "pieces",
         "pcs": "pieces",
-
         "kg": "kg",
         "kilogram": "kg",
         "kilograms": "kg",
-
         "g": "g",
         "gram": "g",
         "grams": "g",
-
         "l": "litres",
         "liter": "litres",
         "liters": "litres",
         "litre": "litres",
         "litres": "litres",
-
         "ml": "ml",
         "millilitre": "ml",
         "millilitres": "ml",
@@ -46,10 +46,70 @@ def normalize_unit(unit: str) -> str:
     return aliases.get(value, value)
 
 
-# 1. Generate quotation using AI Agent JSON
+# --------------------------------------------------
+# ORDER ACCESS VALIDATION
+# --------------------------------------------------
+
+def get_accessible_order(
+    order_id: int,
+    current_user: User,
+    db: Session
+):
+    query = db.query(Order).filter(Order.id == order_id)
+
+    if current_user.role == "customer":
+        query = query.filter(
+            Order.customer_id == current_user.id
+        )
+
+    order = query.first()
+
+    if not order:
+        raise HTTPException(
+            status_code=404,
+            detail="Order not found"
+        )
+
+    return order
+
+
+# --------------------------------------------------
+# FORMAT ORDER RESPONSE
+# --------------------------------------------------
+
+def format_order(order: Order, db: Session):
+    items = db.query(OrderItem).filter(
+        OrderItem.order_id == order.id
+    ).all()
+
+    return {
+        "order_id": order.id,
+        "customer_id": order.customer_id,
+        "customer_message": order.customer_message,
+        "total_amount": order.total_amount,
+        "order_status": order.order_status,
+        "order_date": order.order_date,
+        "items": [
+            {
+                "product_name": item.product_name,
+                "quantity": item.quantity,
+                "unit": item.unit,
+                "price": item.price,
+                "amount": item.amount
+            }
+            for item in items
+        ]
+    }
+
+
+# --------------------------------------------------
+# 1. GENERATE QUOTATION
+# --------------------------------------------------
+
 @router.post("/quotation")
 def generate_quotation(
     request: AIOrderRequest,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
 
@@ -69,7 +129,7 @@ def generate_quotation(
     prepared_items = []
     quotation = []
 
-    # Validate AI extracted products
+    # Validate every requested product
     for item in request.items:
 
         if item.quantity is None:
@@ -89,7 +149,6 @@ def generate_quotation(
             })
             continue
 
-        # Product variants still require inventory verification
         if item.product_details:
             quotation.append({
                 "product": item.product_name,
@@ -101,12 +160,11 @@ def generate_quotation(
 
         product_name = item.product_name.strip()
 
-        # First try exact product name
         product = db.query(Product).filter(
             Product.product_name.ilike(product_name)
         ).first()
 
-        # Handle simple plural names such as notebooks -> notebook
+        # Match common plural names
         if not product and product_name.lower().endswith("ies"):
             singular_name = product_name[:-3] + "y"
 
@@ -134,7 +192,6 @@ def generate_quotation(
             })
             continue
 
-        # Check requested unit against inventory unit
         inventory_unit = normalize_unit(product.unit)
 
         if requested_unit != inventory_unit:
@@ -152,7 +209,6 @@ def generate_quotation(
             "unit": inventory_unit
         })
 
-    # Do not save if any item cannot be verified
     if len(prepared_items) != len(request.items):
         return {
             "status": "incomplete",
@@ -173,7 +229,7 @@ def generate_quotation(
             + item["quantity"]
         )
 
-    # Validate stock and calculate quotation
+    # Validate available stock and calculate quotation
     total = 0
 
     for item in prepared_items:
@@ -212,16 +268,39 @@ def generate_quotation(
             "message": "Some products are unavailable."
         }
 
-    # Prepare order summary
-    customer_message = "AI Agent order: " + ", ".join(
-        f'{item["quantity"]} {item["unit"]} '
-        f'{item["product"].product_name}'
-        for item in prepared_items
+    # Use the logged-in customer's identity
+    if current_user.role == "customer":
+        customer_label = f"Customer: {current_user.name} | "
+        customer_id = current_user.id
+    else:
+        customer_name = (
+            request.customer_name.strip()
+            if request.customer_name
+            else ""
+        )
+
+        customer_label = (
+            f"Customer: {customer_name} | "
+            if customer_name
+            else ""
+        )
+
+        customer_id = None
+
+    customer_message = (
+        customer_label
+        + "AI Agent order: "
+        + ", ".join(
+            f'{item["quantity"]} {item["unit"]} '
+            f'{item["product"].product_name}'
+            for item in prepared_items
+        )
     )
 
-    # Save order as pending owner approval
+    # Save order
     try:
         new_order = Order(
+            customer_id=customer_id,
             customer_message=customer_message,
             total_amount=total,
             order_status="Pending Approval"
@@ -230,7 +309,6 @@ def generate_quotation(
         db.add(new_order)
         db.flush()
 
-        # Save individual order items
         for product_id, quantity in total_quantities.items():
 
             matching_item = next(
@@ -265,15 +343,23 @@ def generate_quotation(
 
     except Exception:
         db.rollback()
+
         raise HTTPException(
             status_code=500,
             detail="Could not save the order"
         )
 
 
-# 2. Approve order and deduct inventory
+# --------------------------------------------------
+# 2. APPROVE ORDER - OWNER ONLY
+# --------------------------------------------------
+
 @router.post("/{order_id}/approve")
-def approve_order(order_id: int, db: Session = Depends(get_db)):
+def approve_order(
+    order_id: int,
+    current_user: User = Depends(require_owner),
+    db: Session = Depends(get_db)
+):
 
     order = db.query(Order).filter(
         Order.id == order_id
@@ -302,13 +388,12 @@ def approve_order(order_id: int, db: Session = Depends(get_db)):
         )
 
     try:
-        # Check all products before deducting stock
         products_to_update = []
 
         for item in items:
             product = db.query(Product).filter(
                 Product.id == item.product_id
-            ).first()
+            ).with_for_update().first()
 
             if not product or product.stock < item.quantity:
                 raise HTTPException(
@@ -316,9 +401,10 @@ def approve_order(order_id: int, db: Session = Depends(get_db)):
                     detail=f"Insufficient stock for {item.product_name}"
                 )
 
-            products_to_update.append((product, item.quantity))
+            products_to_update.append(
+                (product, item.quantity)
+            )
 
-        # Deduct stock only after all checks pass
         for product, quantity in products_to_update:
             product.stock -= quantity
 
@@ -339,9 +425,16 @@ def approve_order(order_id: int, db: Session = Depends(get_db)):
         raise
 
 
-# 3. Reject order
+# --------------------------------------------------
+# 3. REJECT ORDER - OWNER ONLY
+# --------------------------------------------------
+
 @router.post("/{order_id}/reject")
-def reject_order(order_id: int, db: Session = Depends(get_db)):
+def reject_order(
+    order_id: int,
+    current_user: User = Depends(require_owner),
+    db: Session = Depends(get_db)
+):
 
     order = db.query(Order).filter(
         Order.id == order_id
@@ -372,86 +465,65 @@ def reject_order(order_id: int, db: Session = Depends(get_db)):
     }
 
 
-# 4. View all orders
-@router.get("/")
-def get_all_orders(db: Session = Depends(get_db)):
+# --------------------------------------------------
+# 4. VIEW ORDERS
+# OWNER: ALL ORDERS
+# CUSTOMER: OWN ORDERS ONLY
+# --------------------------------------------------
 
-    orders = db.query(Order).order_by(
+@router.get("/")
+def get_all_orders(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+
+    query = db.query(Order)
+
+    if current_user.role == "customer":
+        query = query.filter(
+            Order.customer_id == current_user.id
+        )
+
+    orders = query.order_by(
         Order.id.desc()
     ).all()
 
-    result = []
-
-    for order in orders:
-
-        items = db.query(OrderItem).filter(
-            OrderItem.order_id == order.id
-        ).all()
-
-        result.append({
-            "order_id": order.id,
-            "customer_message": order.customer_message,
-            "total_amount": order.total_amount,
-            "order_status": order.order_status,
-            "order_date": order.order_date,
-            "items": [
-                {
-                    "product_name": item.product_name,
-                    "quantity": item.quantity,
-                    "unit": item.unit,
-                    "price": item.price,
-                    "amount": item.amount
-                }
-                for item in items
-            ]
-        })
-
-    return result
+    return [
+        format_order(order, db)
+        for order in orders
+    ]
 
 
-# 5. View individual order
+# --------------------------------------------------
+# 5. VIEW INDIVIDUAL ORDER
+# --------------------------------------------------
+
 @router.get("/{order_id}")
-def get_order(order_id: int, db: Session = Depends(get_db)):
+def get_order(
+    order_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
 
-    order = db.query(Order).filter(
-        Order.id == order_id
-    ).first()
+    order = get_accessible_order(
+        order_id,
+        current_user,
+        db
+    )
 
-    if not order:
-        raise HTTPException(
-            status_code=404,
-            detail="Order not found"
-        )
-
-    items = db.query(OrderItem).filter(
-        OrderItem.order_id == order_id
-    ).all()
-
-    return {
-        "order_id": order.id,
-        "customer_message": order.customer_message,
-        "total_amount": order.total_amount,
-        "order_status": order.order_status,
-        "order_date": order.order_date,
-        "items": [
-            {
-                "product_name": item.product_name,
-                "quantity": item.quantity,
-                "unit": item.unit,
-                "price": item.price,
-                "amount": item.amount
-            }
-            for item in items
-        ]
-    }
+    return format_order(order, db)
 
 
-# 6. Record customer payment
+# --------------------------------------------------
+# 6. RECORD PAYMENT - OWNER ONLY
+# --------------------------------------------------
+
 @router.post("/{order_id}/payments")
 def record_payment(
     order_id: int,
     amount_paid: float,
     payment_method: str = "Cash",
+    current_user: User = Depends(require_owner),
     db: Session = Depends(get_db)
 ):
 
@@ -477,11 +549,21 @@ def record_payment(
             detail="Payment must be greater than zero"
         )
 
+    if not payment_method.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Payment method cannot be empty"
+        )
+
     payments = db.query(Payment).filter(
         Payment.order_id == order_id
     ).all()
 
-    total_paid = sum(p.amount_paid for p in payments)
+    total_paid = sum(
+        payment.amount_paid
+        for payment in payments
+    )
+
     balance = order.total_amount - total_paid
 
     if amount_paid > balance:
@@ -494,7 +576,7 @@ def record_payment(
         new_payment = Payment(
             order_id=order_id,
             amount_paid=amount_paid,
-            payment_method=payment_method
+            payment_method=payment_method.strip()
         )
 
         db.add(new_payment)
@@ -520,28 +602,34 @@ def record_payment(
         raise
 
 
-# 7. View payment history
+# --------------------------------------------------
+# 7. VIEW PAYMENT HISTORY
+# OWNER: ALL ORDERS
+# CUSTOMER: OWN ORDERS ONLY
+# --------------------------------------------------
+
 @router.get("/{order_id}/payments")
 def get_payment_history(
     order_id: int,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
 
-    order = db.query(Order).filter(
-        Order.id == order_id
-    ).first()
-
-    if not order:
-        raise HTTPException(
-            status_code=404,
-            detail="Order not found"
-        )
+    order = get_accessible_order(
+        order_id,
+        current_user,
+        db
+    )
 
     payments = db.query(Payment).filter(
         Payment.order_id == order_id
     ).all()
 
-    total_paid = sum(p.amount_paid for p in payments)
+    total_paid = sum(
+        payment.amount_paid
+        for payment in payments
+    )
+
     balance = order.total_amount - total_paid
 
     return {
@@ -556,11 +644,11 @@ def get_payment_history(
         ),
         "payments": [
             {
-                "payment_id": p.id,
-                "amount_paid": p.amount_paid,
-                "payment_method": p.payment_method,
-                "payment_date": p.payment_date
+                "payment_id": payment.id,
+                "amount_paid": payment.amount_paid,
+                "payment_method": payment.payment_method,
+                "payment_date": payment.payment_date
             }
-            for p in payments
+            for payment in payments
         ]
     }

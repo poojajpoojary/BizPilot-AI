@@ -1,4 +1,3 @@
-
 from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey
 from datetime import datetime
 
@@ -24,6 +23,9 @@ class Order(Base):
     order_status = Column(String, default="Pending")
     order_date = Column(DateTime, default=datetime.utcnow)
 
+    # The customer who placed this order
+    customer_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+
 
 class OrderItem(Base):
     __tablename__ = "order_items"
@@ -46,3 +48,27 @@ class Payment(Base):
     amount_paid = Column(Float, nullable=False)
     payment_date = Column(DateTime, default=datetime.utcnow)
     payment_method = Column(String, default="Cash")
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False, default="User")
+    email = Column(String, unique=True, nullable=False, index=True)
+    password_hash = Column(String, nullable=False)
+
+    # owner or customer
+    role = Column(String, nullable=False, default="owner")
+
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    token_hash = Column(String, unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)

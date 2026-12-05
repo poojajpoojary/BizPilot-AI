@@ -1,4 +1,16 @@
-
+node_modules
+dist
+dist-ssr
+*.local
 .env
 __pycache__/
 .venv/
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
